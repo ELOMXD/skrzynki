@@ -10,6 +10,7 @@ import org.bukkit.inventory.InventoryHolder;
 import org.bukkit.scheduler.BukkitRunnable;
 import java.util.concurrent.ThreadLocalRandom;
 import net.kyori.adventure.text.Component;
+import net.kyori.adventure.text.format.NamedTextColor;
 import org.bukkit.*;
 import org.bukkit.block.Block;
 import org.bukkit.command.Command;
@@ -28,12 +29,18 @@ import org.joml.Quaternionf;
 import org.joml.Vector3f;
 
 public final class Skrzynki extends JavaPlugin implements Listener {
-    private NamespacedKey partKey, keyKey;
+    private static final Map<String, String> TYPY = new LinkedHashMap<>();
+    static {
+        String[][] t = {{"rzadka", "Rzadka"}, {"petow", "Petów"}, {"kostiumow", "Kostiumów"},
+                {"eventowa", "Eventowa"}, {"epicka", "Epicka"}, {"anarchiczna", "Anarchiczna"},
+                {"endu", "Endu"}, {"piekielna", "Piekielna"}, {"afk", "AFK"}};
+        for (String[] x : t) TYPY.put(x[0], x[1]);
+    }
+    private NamespacedKey partKey, keyKey, typeKey;
     private final Set<Location> busy = new HashSet<>();
 
     private File file;
-    private final List<ItemStack> loot = new ArrayList<>();
-    private Menu editor;
+    private final Map<String, Menu> editors = new HashMap<>();
     private final Set<ItemDisplay> previews = new HashSet<>();
 
     private static final class Menu implements InventoryHolder {
@@ -44,24 +51,33 @@ public final class Skrzynki extends JavaPlugin implements Listener {
     @Override
     public void onEnable() {
         file = new File(getDataFolder(), "nagrody.yml");
-        for (Object o : YamlConfiguration.loadConfiguration(file).getList("nagrody", List.of())) {
-            if (o instanceof ItemStack item) loot.add(item);
-        }
-        editor = new Menu();
-        editor.inventory = getServer().createInventory(editor, 54, Component.text("Nagrody ze skrzynki"));
-        for (int i = 0; i < Math.min(loot.size(), 54); i++) editor.inventory.setItem(i, loot.get(i).clone());
+        YamlConfiguration yml = YamlConfiguration.loadConfiguration(file);
+        TYPY.forEach((id, name) -> {
+            Menu menu = new Menu();
+            menu.inventory = getServer().createInventory(menu, 54, Component.text("Nagrody: " + name));
+            List<?> saved = yml.getList(id, List.of());
+            for (int i = 0; i < Math.min(saved.size(), 54); i++) {
+                if (saved.get(i) instanceof ItemStack item) menu.inventory.setItem(i, item);
+            }
+            editors.put(id, menu);
+        });
         partKey = new NamespacedKey(this, "czesc");
         keyKey = new NamespacedKey(this, "klucz");
+        typeKey = new NamespacedKey(this, "typ");
         getServer().getPluginManager().registerEvents(this, this);
     }
 
-    private void saveLoot() {
-        loot.clear();
-        for (ItemStack item : editor.inventory.getContents()) {
-            if (item != null && !item.isEmpty()) loot.add(item.clone());
+    private static List<ItemStack> items(Inventory inventory) {
+        List<ItemStack> list = new ArrayList<>();
+        for (ItemStack item : inventory.getContents()) {
+            if (item != null && !item.isEmpty()) list.add(item.clone());
         }
+        return list;
+    }
+
+    private void saveLoot() {
         YamlConfiguration yml = new YamlConfiguration();
-        yml.set("nagrody", loot);
+        editors.forEach((id, menu) -> yml.set(id, items(menu.inventory)));
         try {
             yml.save(file);
         } catch (IOException ex) {
@@ -71,7 +87,7 @@ public final class Skrzynki extends JavaPlugin implements Listener {
 
     @EventHandler
     public void onClose(InventoryCloseEvent e) {
-        if (e.getInventory().getHolder() == editor) saveLoot();
+        if (e.getInventory().getHolder() instanceof Menu) saveLoot();
     }
 
     @Override
@@ -80,23 +96,39 @@ public final class Skrzynki extends JavaPlugin implements Listener {
         previews.forEach(Entity::remove);
     }
 
-    private List<ItemDisplay> parts(Block b) {
-        List<ItemDisplay> list = new ArrayList<>();
+    private List<Display> parts(Block b) {
+        List<Display> list = new ArrayList<>();
         for (Entity e : b.getWorld().getNearbyEntities(b.getLocation().add(0.5, 0.5, 0.5), 0.2, 0.2, 0.2)) {
-            if (e instanceof ItemDisplay d && d.getPersistentDataContainer().has(partKey)) list.add(d);
+            if (e instanceof Display d && d.getPersistentDataContainer().has(partKey)) list.add(d);
         }
         return list;
     }
 
-    private void spawn(Block b, String name) {
+    private void spawn(Block b, String name, String type) {
         ItemStack item = new ItemStack(Material.PAPER);
         ItemMeta meta = item.getItemMeta();
-        meta.setItemModel(new NamespacedKey("skrzynki", name));
+        meta.setItemModel(new NamespacedKey("skrzynki", name + "_" + type));
         item.setItemMeta(meta);
         b.getWorld().spawn(b.getLocation().add(0.5, 0.5, 0.5), ItemDisplay.class, d -> {
             d.setItemStack(item);
             d.getPersistentDataContainer().set(partKey, PersistentDataType.STRING, name);
+            d.getPersistentDataContainer().set(typeKey, PersistentDataType.STRING, type);
         });
+    }
+
+    private String typeOf(Block b) {
+        for (Display d : parts(b)) {
+            String type = d.getPersistentDataContainer().get(typeKey, PersistentDataType.STRING);
+            if (type != null) return type;
+        }
+        return "rzadka";
+    }
+
+    @Override
+    public List<String> onTabComplete(CommandSender s, Command c, String alias, String[] args) {
+        if (args.length == 1) return List.of("postaw", "usun", "nagrody", "klucz");
+        if (args.length == 2) return TYPY.keySet().stream().filter(t -> t.startsWith(args[1])).toList();
+        return null;
     }
 
     /** Obraca klape wokol tylnej krawedzi. */
@@ -104,7 +136,7 @@ public final class Skrzynki extends JavaPlugin implements Listener {
         Quaternionf rot = new Quaternionf().rotateX((float) Math.toRadians(degrees));
         Vector3f pivot = new Vector3f(0, 0, 0.34375f);
         Vector3f shift = new Vector3f(pivot).sub(rot.transform(new Vector3f(pivot)));
-        for (ItemDisplay d : parts(b)) {
+        for (Display d : parts(b)) {
             if (!"klapa".equals(d.getPersistentDataContainer().get(partKey, PersistentDataType.STRING))) continue;
             d.setInterpolationDelay(0);
             d.setInterpolationDuration(10);
@@ -115,8 +147,14 @@ public final class Skrzynki extends JavaPlugin implements Listener {
     @Override
     public boolean onCommand(CommandSender s, Command c, String label, String[] args) {
         if (args.length == 0) return false;
-        if (args[0].equalsIgnoreCase("klucz")) {
-            Player target = args.length > 1 ? getServer().getPlayerExact(args[1])
+        String action = args[0].toLowerCase(Locale.ROOT);
+        String type = args.length > 1 ? args[1].toLowerCase(Locale.ROOT) : "";
+        if (!action.equals("usun") && !TYPY.containsKey(type)) {
+            s.sendMessage("Podaj rodzaj: " + String.join(", ", TYPY.keySet()));
+            return true;
+        }
+        if (action.equals("klucz")) {
+            Player target = args.length > 2 ? getServer().getPlayerExact(args[2])
                     : s instanceof Player self ? self : null;
             if (target == null) {
                 s.sendMessage("Nie ma takiego gracza.");
@@ -124,15 +162,16 @@ public final class Skrzynki extends JavaPlugin implements Listener {
             }
             ItemStack key = new ItemStack(Material.TRIPWIRE_HOOK);
             ItemMeta meta = key.getItemMeta();
-            meta.displayName(Component.text("Klucz do skrzynki F"));
-            meta.getPersistentDataContainer().set(keyKey, PersistentDataType.BYTE, (byte) 1);
+            meta.displayName(Component.text("Klucz: " + TYPY.get(type), NamedTextColor.GOLD));
+            meta.getPersistentDataContainer().set(keyKey, PersistentDataType.STRING, type);
+            meta.setItemModel(new NamespacedKey("skrzynki", "klucz_" + type));
             key.setItemMeta(meta);
             target.getInventory().addItem(key);
             return true;
         }
         if (!(s instanceof Player p)) return true;
-        if (args[0].equalsIgnoreCase("nagrody")) {
-            p.openInventory(editor.inventory);
+        if (action.equals("nagrody")) {
+            p.openInventory(editors.get(type).inventory);
             return true;
         }
         Block b = p.getTargetBlockExact(5);
@@ -140,20 +179,29 @@ public final class Skrzynki extends JavaPlugin implements Listener {
             p.sendMessage("Popatrz na blok z bliska.");
             return true;
         }
-        if (args[0].equalsIgnoreCase("postaw")) {
+        if (action.equals("postaw")) {
             Block above = b.getRelative(0, 1, 0);
             if (!above.getType().isAir()) {
                 p.sendMessage("Nad tym blokiem nie ma miejsca.");
                 return true;
             }
             above.setType(Material.BARRIER);
-            spawn(above, "dol");
-            spawn(above, "klapa");
+            spawn(above, "dol", type);
+            spawn(above, "klapa", type);
+            above.getWorld().spawn(above.getLocation().add(0.5, 1.4, 0.5), TextDisplay.class, d -> {
+                d.text(Component.text("Skrzynia " + TYPY.get(type), NamedTextColor.GOLD));
+                d.setBillboard(Display.Billboard.CENTER);
+                d.getPersistentDataContainer().set(partKey, PersistentDataType.STRING, "napis");
+            });
             return true;
         }
-        if (args[0].equalsIgnoreCase("usun")) {
-            List<ItemDisplay> list = parts(b);
-            if (list.isEmpty()) p.sendMessage("To nie jest skrzynka.");
+        if (action.equals("usun")) {
+            List<Display> list = parts(b);
+            // napis wisi blok wyzej
+            for (Entity e : b.getWorld().getNearbyEntities(b.getLocation().add(0.5, 1.4, 0.5), 0.2, 0.2, 0.2)) {
+                if (e instanceof TextDisplay d && d.getPersistentDataContainer().has(partKey)) list.add(d);
+            }
+            if (b.getType() != Material.BARRIER || list.isEmpty()) p.sendMessage("To nie jest skrzynka.");
             else {
                 list.forEach(Entity::remove);
                 b.setType(Material.AIR);
@@ -171,17 +219,19 @@ public final class Skrzynki extends JavaPlugin implements Listener {
         e.setCancelled(true);
         Player p = e.getPlayer();
         ItemStack hand = p.getInventory().getItemInMainHand();
-        if (!hand.hasItemMeta() || !hand.getItemMeta().getPersistentDataContainer().has(keyKey)) {
-            p.sendMessage("Potrzebujesz klucza!");
+        String type = typeOf(b);
+        if (!hand.hasItemMeta() || !type.equals(hand.getItemMeta().getPersistentDataContainer()
+                .get(keyKey, PersistentDataType.STRING))) {
+            p.sendMessage("Potrzebujesz klucza: " + TYPY.get(type));
             return;
         }
-        if (loot.isEmpty()) {
+        List<ItemStack> pool = items(editors.get(type).inventory);
+        if (pool.isEmpty()) {
             p.sendMessage("Brak nagrod w skrzynce.");
             return;
         }
         if (!busy.add(b.getLocation())) return;
         // losujemy z kopii, zeby edycja w trakcie nic nie popsula
-        List<ItemStack> pool = loot.stream().map(ItemStack::clone).toList();
         ThreadLocalRandom random = ThreadLocalRandom.current();
         ItemStack reward = pool.get(random.nextInt(pool.size())).clone();
 
