@@ -20,6 +20,7 @@ import org.bukkit.entity.*;
 import org.bukkit.event.*;
 import org.bukkit.event.block.Action;
 import org.bukkit.event.player.PlayerInteractEvent;
+import org.bukkit.event.player.PlayerQuitEvent;
 import org.bukkit.inventory.EquipmentSlot;
 import org.bukkit.inventory.ItemStack;
 import org.bukkit.inventory.meta.ItemMeta;
@@ -43,6 +44,10 @@ public final class Skrzynki extends JavaPlugin implements Listener {
     private final Set<Location> busy = new HashSet<>();
 
     private File file;
+    /** Frytki schowane na czas animacji. */
+    private final Map<ItemDisplay, ItemStack> hidden = new HashMap<>();
+    /** Nagrody, ktore czekaja na koniec animacji. */
+    private final Map<UUID, List<ItemStack>> pending = new HashMap<>();
     private final Map<String, Menu> editors = new HashMap<>();
     private final Set<ItemDisplay> previews = new HashSet<>();
 
@@ -171,10 +176,31 @@ public final class Skrzynki extends JavaPlugin implements Listener {
         }
     }
 
+    /** Wydaje nagrode tylko raz: po animacji, przy wyjsciu lub przy wylaczeniu pluginu. */
+    private void give(Player p, ItemStack reward) {
+        List<ItemStack> list = pending.get(p.getUniqueId());
+        if (list == null || !list.remove(reward)) return;
+        p.getInventory().addItem(reward.clone()).values()
+                .forEach(left -> p.getWorld().dropItemNaturally(p.getLocation(), left));
+    }
+
+    private void giveAll(Player p) {
+        for (ItemStack reward : List.copyOf(pending.getOrDefault(p.getUniqueId(), List.of()))) {
+            give(p, reward);
+        }
+    }
+
+    @EventHandler
+    public void onQuit(PlayerQuitEvent e) {
+        giveAll(e.getPlayer());
+    }
+
     @Override
     public void onDisable() {
+        getServer().getOnlinePlayers().forEach(this::giveAll);
         saveLoot();
         previews.forEach(Entity::remove);
+        hidden.forEach(ItemDisplay::setItemStack);
     }
 
     private List<Display> parts(Block b) {
@@ -291,6 +317,71 @@ public final class Skrzynki extends JavaPlugin implements Listener {
         return false;
     }
 
+    /** Ustawia gore skrzynki: wysokosc, obrot wokol osi i przechyl. */
+    private void pose(Block b, double up, double spin, double tilt) {
+        Quaternionf rot = new Quaternionf().rotateY((float) spin).rotateZ((float) tilt);
+        for (Display d : parts(b)) {
+            if (!"klapa".equals(d.getPersistentDataContainer().get(partKey, PersistentDataType.STRING))) continue;
+            d.setInterpolationDelay(0);
+            d.setInterpolationDuration(4);
+            d.setTransformation(new Transformation(new Vector3f(0, PODSTAWA + (float) up, 0), rot,
+                    new Vector3f(SKALA, SKALA, SKALA), new Quaternionf()));
+        }
+    }
+
+    private void animate(Block b, String type, int t, Location at) {
+        double rise = Math.min(1.0, t / 20.0);
+        double hop = Math.abs(Math.sin(t / 8.0));
+        double shake = (t / 4 % 2 == 0) ? 0.2 : -0.2;
+        World w = b.getWorld();
+        switch (type) {
+            case "epicka" -> { // gorna bulka unosi sie i powoli kreci
+                pose(b, 0.6 * rise, t / 12.0, 0);
+                w.spawnParticle(Particle.HAPPY_VILLAGER, at, 3, 0.5, 0.2, 0.5);
+            }
+            case "petow" -> { // parowka skacze
+                pose(b, 0.6 * hop, 0, shake / 2);
+                w.spawnParticle(Particle.HEART, at, 1, 0.5, 0.3, 0.5);
+            }
+            case "kostiumow" -> { // donut wiruje i faluje
+                pose(b, 0.3 * rise + 0.2 * hop, t / 6.0, 0.25);
+                w.spawnParticle(Particle.END_ROD, at, 3, 0.6, 0.3, 0.6, 0.01);
+            }
+            case "eventowa" -> { // deser strzela fajerwerkami
+                pose(b, 0.4 * hop, t / 10.0, 0);
+                w.spawnParticle(Particle.FIREWORK, at.clone().add(0, 0.6, 0), 8, 0.2, 0.2, 0.2, 0.08);
+            }
+            case "anarchiczna" -> { // pizza lata jak podrzucone ciasto
+                pose(b, 0.7 * hop, t / 4.0, 0);
+                w.spawnParticle(Particle.SMOKE, at, 6, 0.4, 0.1, 0.4, 0.01);
+            }
+            case "endu" -> { // napoj trzesie sie, portalowe czasteczki
+                pose(b, 0.3 * rise, 0, shake);
+                w.spawnParticle(Particle.PORTAL, at, 25, 0.3, 0.3, 0.3, 0.5);
+            }
+            case "piekielna" -> { // taco drzy w ogniu
+                pose(b, 0.3 * rise, shake, shake / 2);
+                w.spawnParticle(Particle.FLAME, at, 10, 0.5, 0.2, 0.5, 0.02);
+            }
+            default -> { // nuggetsy podskakuja
+                pose(b, 0.5 * hop, 0, shake / 2);
+                w.spawnParticle(Particle.CLOUD, at, 3, 0.4, 0.1, 0.4, 0.01);
+            }
+        }
+    }
+
+    private ItemDisplay floating(Location at, ItemDisplay.ItemDisplayTransform transform, ItemStack item) {
+        ItemDisplay display = at.getWorld().spawn(at, ItemDisplay.class, d -> {
+            d.setPersistent(false);
+            d.setItemStack(item);
+            d.setItemDisplayTransform(transform);
+            d.setTeleportDuration(4);
+            if (transform == ItemDisplay.ItemDisplayTransform.GROUND) d.setBillboard(Display.Billboard.VERTICAL);
+        });
+        previews.add(display);
+        return display;
+    }
+
     @EventHandler
     public void onClick(PlayerInteractEvent e) {
         Block b = e.getClickedBlock();
@@ -324,10 +415,8 @@ public final class Skrzynki extends JavaPlugin implements Listener {
         }
         ItemStack reward = clean(won);
 
-        // nagroda trafia do gracza od razu, wiec nie przepadnie po wyjsciu
         hand.setAmount(hand.getAmount() - 1);
-        p.getInventory().addItem(reward.clone()).values()
-                .forEach(left -> p.getWorld().dropItemNaturally(p.getLocation(), left));
+        pending.computeIfAbsent(p.getUniqueId(), id -> new ArrayList<>()).add(reward);
 
         Location center = b.getLocation().add(0.5, 1.4, 0.5);
         ItemDisplay show = b.getWorld().spawn(center, ItemDisplay.class, d -> {
@@ -337,7 +426,32 @@ public final class Skrzynki extends JavaPlugin implements Listener {
             d.setTeleportDuration(4);
         });
         previews.add(show);
-        setLid(b, 100);
+
+        // rzadka (frytki): zamiast otwierania klapy frytki wylatuja i kraza
+        boolean frytki = type.equals("rzadka");
+        List<ItemDisplay> fries = new ArrayList<>();
+        List<ItemDisplay> ring = new ArrayList<>();
+        ItemDisplay lid = null;
+        if (frytki) {
+            for (Display d : parts(b)) {
+                if (d instanceof ItemDisplay part && "klapa".equals(
+                        d.getPersistentDataContainer().get(partKey, PersistentDataType.STRING))) lid = part;
+            }
+            if (lid != null) {
+                hidden.put(lid, lid.getItemStack());
+                lid.setItemStack(new ItemStack(Material.AIR));
+            }
+            ItemStack fry = new ItemStack(Material.PAPER);
+            ItemMeta meta = fry.getItemMeta();
+            meta.setItemModel(new NamespacedKey("skrzynki", "frytka"));
+            fry.setItemMeta(meta);
+            for (int i = 0; i < 6; i++) {
+                fries.add(floating(center, ItemDisplay.ItemDisplayTransform.NONE, fry));
+                ring.add(floating(center, ItemDisplay.ItemDisplayTransform.GROUND,
+                        clean(pool.get(random.nextInt(pool.size())))));
+            }
+        }
+        ItemDisplay hiddenLid = lid;
         b.getWorld().playSound(center, Sound.BLOCK_CHEST_OPEN, 1f, 1f);
 
         new BukkitRunnable() {
@@ -345,6 +459,21 @@ public final class Skrzynki extends JavaPlugin implements Listener {
             @Override
             public void run() {
                 ticks += 4;
+                if (!frytki && ticks < 100) animate(b, type, ticks, center);
+                double grow = Math.min(1.0, ticks / 24.0);
+                for (int i = 0; i < fries.size(); i++) {
+                    double angle = ticks / 10.0 + i * Math.PI / 3;
+                    fries.get(i).teleport(center.clone().add(Math.cos(angle) * 0.55 * grow,
+                            grow * (0.5 + 0.15 * Math.sin(angle * 2)), Math.sin(angle) * 0.55 * grow));
+                }
+                for (int i = 0; i < ring.size(); i++) {
+                    double angle = -ticks / 14.0 + i * Math.PI / 3;
+                    ring.get(i).teleport(center.clone().add(Math.cos(angle) * 1.2 * grow,
+                            0.4 * grow, Math.sin(angle) * 1.2 * grow));
+                    if (ticks < 60 && ticks % 8 == 0) {
+                        ring.get(i).setItemStack(clean(pool.get(random.nextInt(pool.size()))));
+                    }
+                }
                 if (ticks <= 60) {
                     show.setItemStack(clean(pool.get(random.nextInt(pool.size()))));
                     show.teleport(center.clone().add(0, ticks / 60.0, 0));
@@ -352,13 +481,24 @@ public final class Skrzynki extends JavaPlugin implements Listener {
                 }
                 if (ticks == 60) {
                     show.setItemStack(reward);
+                    give(p, reward);
+                    ring.forEach(d -> {
+                        d.remove();
+                        previews.remove(d);
+                    });
+                    ring.clear();
                     b.getWorld().spawnParticle(Particle.HAPPY_VILLAGER, center.clone().add(0, 1, 0), 30, 0.3, 0.3, 0.3);
                     b.getWorld().playSound(center, Sound.ENTITY_PLAYER_LEVELUP, 1f, 1f);
                 }
                 if (ticks >= 100) {
                     show.remove();
                     previews.remove(show);
-                    setLid(b, 0);
+                    fries.forEach(d -> {
+                        d.remove();
+                        previews.remove(d);
+                    });
+                    if (hiddenLid != null) hiddenLid.setItemStack(hidden.remove(hiddenLid));
+                    if (!frytki) setLid(b, 0);
                     b.getWorld().playSound(center, Sound.BLOCK_CHEST_CLOSE, 1f, 1f);
                     busy.remove(b.getLocation());
                     cancel();
