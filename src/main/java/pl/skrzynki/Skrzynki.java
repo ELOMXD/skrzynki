@@ -6,6 +6,7 @@ import java.util.*;
 import org.bukkit.configuration.file.YamlConfiguration;
 import org.bukkit.event.inventory.InventoryClickEvent;
 import org.bukkit.event.inventory.InventoryCloseEvent;
+import org.bukkit.event.inventory.InventoryDragEvent;
 import org.bukkit.inventory.Inventory;
 import org.bukkit.inventory.InventoryHolder;
 import org.bukkit.scheduler.BukkitRunnable;
@@ -41,11 +42,9 @@ public final class Skrzynki extends JavaPlugin implements Listener {
     private NamespacedKey partKey, keyKey, typeKey, chanceKey;
     private static final float SKALA = 1.6f;
     private static final float PODSTAWA = (SKALA - 1) / 2;
-    private final Set<Location> busy = new HashSet<>();
+    private final Set<UUID> busy = new HashSet<>();
 
     private File file;
-    /** Frytki schowane na czas animacji. */
-    private final Map<ItemDisplay, ItemStack> hidden = new HashMap<>();
     /** Nagrody, ktore czekaja na koniec animacji. */
     private final Map<UUID, List<ItemStack>> pending = new HashMap<>();
     private final Map<String, Menu> editors = new HashMap<>();
@@ -200,7 +199,6 @@ public final class Skrzynki extends JavaPlugin implements Listener {
         getServer().getOnlinePlayers().forEach(this::giveAll);
         saveLoot();
         previews.forEach(Entity::remove);
-        hidden.forEach(ItemDisplay::setItemStack);
     }
 
     private List<Display> parts(Block b) {
@@ -238,20 +236,6 @@ public final class Skrzynki extends JavaPlugin implements Listener {
         if (args.length == 1) return List.of("postaw", "usun", "nagrody", "klucz");
         if (args.length == 2) return TYPY.keySet().stream().filter(t -> t.startsWith(args[1])).toList();
         return null;
-    }
-
-    /** Obraca klape wokol tylnej krawedzi. */
-    private void setLid(Block b, float degrees) {
-        Quaternionf rot = new Quaternionf().rotateX((float) Math.toRadians(degrees));
-        Vector3f pivot = new Vector3f(0, 0, 0.34375f * SKALA);
-        Vector3f shift = new Vector3f(pivot).sub(rot.transform(new Vector3f(pivot)));
-        shift.y += PODSTAWA;
-        for (Display d : parts(b)) {
-            if (!"klapa".equals(d.getPersistentDataContainer().get(partKey, PersistentDataType.STRING))) continue;
-            d.setInterpolationDelay(0);
-            d.setInterpolationDuration(10);
-            d.setTransformation(new Transformation(shift, rot, new Vector3f(SKALA, SKALA, SKALA), new Quaternionf()));
-        }
     }
 
     @Override
@@ -317,69 +301,199 @@ public final class Skrzynki extends JavaPlugin implements Listener {
         return false;
     }
 
-    /** Ustawia gore skrzynki: wysokosc, obrot wokol osi i przechyl. */
-    private void pose(Block b, double up, double spin, double tilt) {
+    /** Ustawia prywatna gore skrzynki: wysokosc, obrot i przechyl. */
+    private void pose(Display d, double up, double spin, double tilt) {
+        if (d == null) return;
         Quaternionf rot = new Quaternionf().rotateY((float) spin).rotateZ((float) tilt);
-        for (Display d : parts(b)) {
-            if (!"klapa".equals(d.getPersistentDataContainer().get(partKey, PersistentDataType.STRING))) continue;
-            d.setInterpolationDelay(0);
-            d.setInterpolationDuration(4);
-            d.setTransformation(new Transformation(new Vector3f(0, PODSTAWA + (float) up, 0), rot,
-                    new Vector3f(SKALA, SKALA, SKALA), new Quaternionf()));
-        }
+        d.setInterpolationDelay(0);
+        d.setInterpolationDuration(4);
+        d.setTransformation(new Transformation(new Vector3f(0, PODSTAWA + (float) up, 0), rot,
+                new Vector3f(SKALA, SKALA, SKALA), new Quaternionf()));
     }
 
-    private void animate(Block b, String type, int t, Location at) {
+    private void animate(Player p, Display lid, String type, int t, Location at) {
         double rise = Math.min(1.0, t / 20.0);
         double hop = Math.abs(Math.sin(t / 8.0));
         double shake = (t / 4 % 2 == 0) ? 0.2 : -0.2;
-        World w = b.getWorld();
         switch (type) {
             case "epicka" -> { // gorna bulka unosi sie i powoli kreci
-                pose(b, 0.6 * rise, t / 12.0, 0);
-                w.spawnParticle(Particle.HAPPY_VILLAGER, at, 3, 0.5, 0.2, 0.5);
+                pose(lid, 0.6 * rise, t / 12.0, 0);
+                p.spawnParticle(Particle.HAPPY_VILLAGER, at, 3, 0.5, 0.2, 0.5);
             }
             case "petow" -> { // parowka skacze
-                pose(b, 0.6 * hop, 0, shake / 2);
-                w.spawnParticle(Particle.HEART, at, 1, 0.5, 0.3, 0.5);
+                pose(lid, 0.6 * hop, 0, shake / 2);
+                p.spawnParticle(Particle.HEART, at, 1, 0.5, 0.3, 0.5);
             }
             case "kostiumow" -> { // donut wiruje i faluje
-                pose(b, 0.3 * rise + 0.2 * hop, t / 6.0, 0.25);
-                w.spawnParticle(Particle.END_ROD, at, 3, 0.6, 0.3, 0.6, 0.01);
+                pose(lid, 0.3 * rise + 0.2 * hop, t / 6.0, 0.25);
+                p.spawnParticle(Particle.END_ROD, at, 3, 0.6, 0.3, 0.6, 0.01);
             }
             case "eventowa" -> { // deser strzela fajerwerkami
-                pose(b, 0.4 * hop, t / 10.0, 0);
-                w.spawnParticle(Particle.FIREWORK, at.clone().add(0, 0.6, 0), 8, 0.2, 0.2, 0.2, 0.08);
+                pose(lid, 0.4 * hop, t / 10.0, 0);
+                p.spawnParticle(Particle.FIREWORK, at.clone().add(0, 0.6, 0), 8, 0.2, 0.2, 0.2, 0.08);
             }
             case "anarchiczna" -> { // pizza lata jak podrzucone ciasto
-                pose(b, 0.7 * hop, t / 4.0, 0);
-                w.spawnParticle(Particle.SMOKE, at, 6, 0.4, 0.1, 0.4, 0.01);
+                pose(lid, 0.7 * hop, t / 4.0, 0);
+                p.spawnParticle(Particle.SMOKE, at, 6, 0.4, 0.1, 0.4, 0.01);
             }
             case "endu" -> { // napoj trzesie sie, portalowe czasteczki
-                pose(b, 0.3 * rise, 0, shake);
-                w.spawnParticle(Particle.PORTAL, at, 25, 0.3, 0.3, 0.3, 0.5);
+                pose(lid, 0.3 * rise, 0, shake);
+                p.spawnParticle(Particle.PORTAL, at, 25, 0.3, 0.3, 0.3, 0.5);
             }
             case "piekielna" -> { // taco drzy w ogniu
-                pose(b, 0.3 * rise, shake, shake / 2);
-                w.spawnParticle(Particle.FLAME, at, 10, 0.5, 0.2, 0.5, 0.02);
+                pose(lid, 0.3 * rise, shake, shake / 2);
+                p.spawnParticle(Particle.FLAME, at, 10, 0.5, 0.2, 0.5, 0.02);
             }
             default -> { // nuggetsy podskakuja
-                pose(b, 0.5 * hop, 0, shake / 2);
-                w.spawnParticle(Particle.CLOUD, at, 3, 0.4, 0.1, 0.4, 0.01);
+                pose(lid, 0.5 * hop, 0, shake / 2);
+                p.spawnParticle(Particle.CLOUD, at, 3, 0.4, 0.1, 0.4, 0.01);
             }
         }
     }
 
-    private ItemDisplay floating(Location at, ItemDisplay.ItemDisplayTransform transform, ItemStack item) {
+    private ItemDisplay floating(Player p, Location at, ItemDisplay.ItemDisplayTransform transform, ItemStack item) {
         ItemDisplay display = at.getWorld().spawn(at, ItemDisplay.class, d -> {
             d.setPersistent(false);
+            d.setVisibleByDefault(false);
             d.setItemStack(item);
             d.setItemDisplayTransform(transform);
             d.setTeleportDuration(4);
             if (transform == ItemDisplay.ItemDisplayTransform.GROUND) d.setBillboard(Display.Billboard.VERTICAL);
         });
+        p.showEntity(this, display);
         previews.add(display);
         return display;
+    }
+
+    private static final class MassMenu implements InventoryHolder {
+        String type;
+        Inventory inventory;
+        @Override public Inventory getInventory() { return inventory; }
+    }
+
+    private ItemStack draw(List<ItemStack> pool) {
+        int roll = ThreadLocalRandom.current().nextInt(pool.stream().mapToInt(this::chance).sum());
+        for (ItemStack item : pool) {
+            roll -= chance(item);
+            if (roll < 0) return clean(item);
+        }
+        return clean(pool.get(0));
+    }
+
+    private boolean isKey(ItemStack item, String type) {
+        return item != null && item.hasItemMeta() && type.equals(item.getItemMeta()
+                .getPersistentDataContainer().get(keyKey, PersistentDataType.STRING));
+    }
+
+    private int countKeys(Player p, String type) {
+        int count = 0;
+        for (ItemStack item : p.getInventory().getStorageContents()) {
+            if (isKey(item, type)) count += item.getAmount();
+        }
+        return count;
+    }
+
+    /** Niewidzialny przedmiot: przycisk jest namalowany w tle, tu zostaje tylko opis. */
+    private static ItemStack button(String name, NamedTextColor color) {
+        ItemStack item = new ItemStack(Material.PAPER);
+        ItemMeta meta = item.getItemMeta();
+        meta.displayName(Component.text(name, color));
+        meta.setItemModel(new NamespacedKey("skrzynki", "pusty"));
+        item.setItemMeta(meta);
+        return item;
+    }
+
+    private ItemStack counter(Player p, String type) {
+        int keys = countKeys(p, type);
+        ItemStack item = button("Twoje klucze: " + keys, NamedTextColor.GOLD);
+        ItemMeta meta = item.getItemMeta();
+        meta.setItemModel(new NamespacedKey("skrzynki", "klucz_" + type));
+        meta.setMaxStackSize(99);
+        item.setItemMeta(meta);
+        item.setAmount(Math.max(1, Math.min(99, keys)));
+        return item;
+    }
+
+    private void openMass(Player p, String type) {
+        MassMenu menu = new MassMenu();
+        menu.type = type;
+        Component title = Component.text("\uE001\uE000\uE002", NamedTextColor.WHITE)
+                .font(net.kyori.adventure.key.Key.key("skrzynki", "gui"))
+                .append(Component.text("Podgląd: " + TYPY.get(type), NamedTextColor.DARK_GRAY)
+                        .font(net.kyori.adventure.key.Key.key("minecraft", "default")));
+        menu.inventory = getServer().createInventory(menu, 54, title);
+
+        // podglad nagrod z procentami
+        List<ItemStack> pool = items(editors.get(type).inventory);
+        int total = pool.stream().mapToInt(this::chance).sum();
+        for (int i = 0; i < Math.min(pool.size(), 45); i++) {
+            ItemStack shown = clean(pool.get(i));
+            ItemMeta meta = shown.getItemMeta();
+            List<Component> lore = new ArrayList<>(Objects.requireNonNullElse(meta.lore(), List.of()));
+            lore.add(Component.text(String.format("Szansa: %.1f%%", 100.0 * chance(pool.get(i)) / total),
+                    NamedTextColor.YELLOW));
+            meta.lore(lore);
+            shown.setItemMeta(meta);
+            menu.inventory.setItem(i, shown);
+        }
+        for (int slot = 45; slot <= 47; slot++) menu.inventory.setItem(slot, button("Otwórz 1", NamedTextColor.GREEN));
+        menu.inventory.setItem(48, button("Otwórz 10", NamedTextColor.YELLOW));
+        menu.inventory.setItem(49, counter(p, type));
+        for (int slot = 51; slot <= 53; slot++) {
+            menu.inventory.setItem(slot, button("Otwórz wszystkie (max 64)", NamedTextColor.RED));
+        }
+        p.openInventory(menu.inventory);
+    }
+
+    @EventHandler
+    public void onMassDrag(InventoryDragEvent e) {
+        if (e.getView().getTopInventory().getHolder() instanceof MassMenu) e.setCancelled(true);
+    }
+
+    @EventHandler
+    public void onMassClick(InventoryClickEvent e) {
+        if (!(e.getView().getTopInventory().getHolder() instanceof MassMenu menu)) return;
+        e.setCancelled(true);
+        if (e.getClickedInventory() != menu.inventory || !(e.getWhoClicked() instanceof Player p)) return;
+        int wanted = switch (e.getSlot()) {
+            case 45, 46, 47 -> 1;
+            case 48 -> 10;
+            case 51, 52, 53 -> 64;
+            default -> 0;
+        };
+        if (wanted == 0) return;
+        List<ItemStack> pool = items(editors.get(menu.type).inventory);
+        int amount = Math.min(wanted, countKeys(p, menu.type));
+        if (pool.isEmpty() || amount == 0) {
+            p.sendMessage(pool.isEmpty() ? "Brak nagrod w skrzynce." : "Nie masz kluczy!");
+            return;
+        }
+        // najpierw zabieramy klucze, potem dajemy nagrody
+        int left = amount;
+        ItemStack[] contents = p.getInventory().getStorageContents();
+        for (int i = 0; i < contents.length && left > 0; i++) {
+            if (!isKey(contents[i], menu.type)) continue;
+            int take = Math.min(left, contents[i].getAmount());
+            contents[i].setAmount(contents[i].getAmount() - take);
+            left -= take;
+        }
+        p.getInventory().setStorageContents(contents);
+
+        Map<ItemStack, Integer> won = new LinkedHashMap<>();
+        for (int n = 0; n < amount; n++) {
+            ItemStack reward = draw(pool);
+            won.merge(reward.asOne(), reward.getAmount(), Integer::sum);
+            p.getInventory().addItem(reward).values()
+                    .forEach(rest -> p.getWorld().dropItemNaturally(p.getLocation(), rest));
+        }
+        p.sendMessage(Component.text("Otworzono skrzynek: " + amount, NamedTextColor.GOLD));
+        won.forEach((item, count) -> {
+            ItemMeta meta = item.getItemMeta();
+            Component name = meta.hasDisplayName() ? meta.displayName() : Component.translatable(item.getType());
+            p.sendMessage(Component.text("- ").append(name).append(Component.text(" x" + count)));
+        });
+        p.playSound(p.getLocation(), Sound.ENTITY_PLAYER_LEVELUP, 1f, 1f);
+        menu.inventory.setItem(49, counter(p, menu.type));
     }
 
     @EventHandler
@@ -391,6 +505,10 @@ public final class Skrzynki extends JavaPlugin implements Listener {
         Player p = e.getPlayer();
         ItemStack hand = p.getInventory().getItemInMainHand();
         String type = typeOf(b);
+        if (p.isSneaking()) {
+            openMass(p, type);
+            return;
+        }
         if (!hand.hasItemMeta() || !type.equals(hand.getItemMeta().getPersistentDataContainer()
                 .get(keyKey, PersistentDataType.STRING))) {
             p.sendMessage("Potrzebujesz klucza: " + TYPY.get(type));
@@ -401,65 +519,53 @@ public final class Skrzynki extends JavaPlugin implements Listener {
             p.sendMessage("Brak nagrod w skrzynce.");
             return;
         }
-        if (!busy.add(b.getLocation())) return;
+        if (!busy.add(p.getUniqueId())) return;
         // losujemy z kopii, zeby edycja w trakcie nic nie popsula
         ThreadLocalRandom random = ThreadLocalRandom.current();
-        int roll = random.nextInt(pool.stream().mapToInt(this::chance).sum());
-        ItemStack won = pool.get(0);
-        for (ItemStack item : pool) {
-            roll -= chance(item);
-            if (roll < 0) {
-                won = item;
-                break;
-            }
-        }
-        ItemStack reward = clean(won);
+        ItemStack reward = draw(pool);
 
         hand.setAmount(hand.getAmount() - 1);
         pending.computeIfAbsent(p.getUniqueId(), id -> new ArrayList<>()).add(reward);
 
         Location center = b.getLocation().add(0.5, 1.4, 0.5);
-        ItemDisplay show = b.getWorld().spawn(center, ItemDisplay.class, d -> {
-            d.setPersistent(false);
-            d.setBillboard(Display.Billboard.VERTICAL);
-            d.setItemDisplayTransform(ItemDisplay.ItemDisplayTransform.GROUND);
-            d.setTeleportDuration(4);
-        });
-        previews.add(show);
+        ItemDisplay show = floating(p, center, ItemDisplay.ItemDisplayTransform.GROUND, new ItemStack(Material.AIR));
+        p.playSound(center, Sound.BLOCK_CHEST_OPEN, 1f, 1f);
 
-        // rzadka (frytki): zamiast otwierania klapy frytki wylatuja i kraza
+        ItemDisplay found = null;
+        for (Display d : parts(b)) {
+            if (d instanceof ItemDisplay part && "klapa".equals(
+                    d.getPersistentDataContainer().get(partKey, PersistentDataType.STRING))) found = part;
+        }
+        // prawdziwa gora zostaje dla innych, otwierajacy widzi wlasna kopie
+        ItemDisplay real = found;
+        if (real != null) p.hideEntity(this, real);
+
         boolean frytki = type.equals("rzadka");
         List<ItemDisplay> fries = new ArrayList<>();
         List<ItemDisplay> ring = new ArrayList<>();
-        ItemDisplay lid = null;
+        ItemDisplay copy = null;
         if (frytki) {
-            for (Display d : parts(b)) {
-                if (d instanceof ItemDisplay part && "klapa".equals(
-                        d.getPersistentDataContainer().get(partKey, PersistentDataType.STRING))) lid = part;
-            }
-            if (lid != null) {
-                hidden.put(lid, lid.getItemStack());
-                lid.setItemStack(new ItemStack(Material.AIR));
-            }
             ItemStack fry = new ItemStack(Material.PAPER);
             ItemMeta meta = fry.getItemMeta();
             meta.setItemModel(new NamespacedKey("skrzynki", "frytka"));
             fry.setItemMeta(meta);
             for (int i = 0; i < 6; i++) {
-                fries.add(floating(center, ItemDisplay.ItemDisplayTransform.NONE, fry));
-                ring.add(floating(center, ItemDisplay.ItemDisplayTransform.GROUND,
+                fries.add(floating(p, center, ItemDisplay.ItemDisplayTransform.NONE, fry));
+                ring.add(floating(p, center, ItemDisplay.ItemDisplayTransform.GROUND,
                         clean(pool.get(random.nextInt(pool.size())))));
             }
+        } else if (real != null) {
+            copy = floating(p, real.getLocation(), ItemDisplay.ItemDisplayTransform.NONE, real.getItemStack());
+            copy.setTransformation(real.getTransformation());
         }
-        ItemDisplay hiddenLid = lid;
-        b.getWorld().playSound(center, Sound.BLOCK_CHEST_OPEN, 1f, 1f);
+        ItemDisplay lid = copy;
 
         new BukkitRunnable() {
             int ticks;
             @Override
             public void run() {
                 ticks += 4;
-                if (!frytki && ticks < 100) animate(b, type, ticks, center);
+                if (!frytki && ticks < 100) animate(p, lid, type, ticks, center);
                 double grow = Math.min(1.0, ticks / 24.0);
                 for (int i = 0; i < fries.size(); i++) {
                     double angle = ticks / 10.0 + i * Math.PI / 3;
@@ -477,7 +583,7 @@ public final class Skrzynki extends JavaPlugin implements Listener {
                 if (ticks <= 60) {
                     show.setItemStack(clean(pool.get(random.nextInt(pool.size()))));
                     show.teleport(center.clone().add(0, ticks / 60.0, 0));
-                    b.getWorld().playSound(center, Sound.UI_BUTTON_CLICK, 0.4f, 1.5f);
+                    p.playSound(center, Sound.UI_BUTTON_CLICK, 0.4f, 1.5f);
                 }
                 if (ticks == 60) {
                     show.setItemStack(reward);
@@ -487,8 +593,8 @@ public final class Skrzynki extends JavaPlugin implements Listener {
                         previews.remove(d);
                     });
                     ring.clear();
-                    b.getWorld().spawnParticle(Particle.HAPPY_VILLAGER, center.clone().add(0, 1, 0), 30, 0.3, 0.3, 0.3);
-                    b.getWorld().playSound(center, Sound.ENTITY_PLAYER_LEVELUP, 1f, 1f);
+                    p.spawnParticle(Particle.HAPPY_VILLAGER, center.clone().add(0, 1, 0), 30, 0.3, 0.3, 0.3);
+                    p.playSound(center, Sound.ENTITY_PLAYER_LEVELUP, 1f, 1f);
                 }
                 if (ticks >= 100) {
                     show.remove();
@@ -497,10 +603,13 @@ public final class Skrzynki extends JavaPlugin implements Listener {
                         d.remove();
                         previews.remove(d);
                     });
-                    if (hiddenLid != null) hiddenLid.setItemStack(hidden.remove(hiddenLid));
-                    if (!frytki) setLid(b, 0);
-                    b.getWorld().playSound(center, Sound.BLOCK_CHEST_CLOSE, 1f, 1f);
-                    busy.remove(b.getLocation());
+                    if (lid != null) {
+                        lid.remove();
+                        previews.remove(lid);
+                    }
+                    if (real != null && real.isValid()) p.showEntity(Skrzynki.this, real);
+                    p.playSound(center, Sound.BLOCK_CHEST_CLOSE, 1f, 1f);
+                    busy.remove(p.getUniqueId());
                     cancel();
                 }
             }
