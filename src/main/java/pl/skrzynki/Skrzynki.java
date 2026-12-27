@@ -4,6 +4,7 @@ import java.io.File;
 import java.io.IOException;
 import java.util.*;
 import org.bukkit.configuration.file.YamlConfiguration;
+import org.bukkit.event.inventory.InventoryClickEvent;
 import org.bukkit.event.inventory.InventoryCloseEvent;
 import org.bukkit.inventory.Inventory;
 import org.bukkit.inventory.InventoryHolder;
@@ -36,7 +37,9 @@ public final class Skrzynki extends JavaPlugin implements Listener {
                 {"endu", "Endu"}, {"piekielna", "Piekielna"}, {"afk", "AFK"}};
         for (String[] x : t) TYPY.put(x[0], x[1]);
     }
-    private NamespacedKey partKey, keyKey, typeKey;
+    private NamespacedKey partKey, keyKey, typeKey, chanceKey;
+    private static final float SKALA = 1.6f;
+    private static final float PODSTAWA = (SKALA - 1) / 2;
     private final Set<Location> busy = new HashSet<>();
 
     private File file;
@@ -64,6 +67,7 @@ public final class Skrzynki extends JavaPlugin implements Listener {
         partKey = new NamespacedKey(this, "czesc");
         keyKey = new NamespacedKey(this, "klucz");
         typeKey = new NamespacedKey(this, "typ");
+        chanceKey = new NamespacedKey(this, "szansa");
         getServer().getPluginManager().registerEvents(this, this);
     }
 
@@ -85,9 +89,86 @@ public final class Skrzynki extends JavaPlugin implements Listener {
         }
     }
 
+    private int chance(ItemStack item) {
+        if (!item.hasItemMeta()) return 10;
+        return item.getItemMeta().getPersistentDataContainer()
+                .getOrDefault(chanceKey, PersistentDataType.INTEGER, 10);
+    }
+
+    /** Kopia przedmiotu bez dopisku o szansie. */
+    private ItemStack clean(ItemStack item) {
+        ItemStack copy = item.clone();
+        ItemMeta meta = copy.getItemMeta();
+        if (meta == null || !meta.getPersistentDataContainer().has(chanceKey)) return copy;
+        meta.getPersistentDataContainer().remove(chanceKey);
+        List<Component> lore = new ArrayList<>(Objects.requireNonNullElse(meta.lore(), List.of()));
+        if (!lore.isEmpty()) lore.remove(lore.size() - 1);
+        meta.lore(lore.isEmpty() ? null : lore);
+        copy.setItemMeta(meta);
+        return copy;
+    }
+
+    /** Dopisuje pod kazdym przedmiotem punkty i faktyczny procent. */
+    private void refresh(Inventory inventory) {
+        int total = items(inventory).stream().mapToInt(this::chance).sum();
+        for (int i = 0; i < inventory.getSize(); i++) {
+            ItemStack item = inventory.getItem(i);
+            if (item == null || item.isEmpty()) continue;
+            int points = chance(item);
+            ItemStack copy = clean(item);
+            ItemMeta meta = copy.getItemMeta();
+            List<Component> lore = new ArrayList<>(Objects.requireNonNullElse(meta.lore(), List.of()));
+            lore.add(Component.text(String.format("Szansa: %.1f%% (punkty: %d)",
+                    100.0 * points / total, points), NamedTextColor.YELLOW));
+            meta.lore(lore);
+            meta.getPersistentDataContainer().set(chanceKey, PersistentDataType.INTEGER, points);
+            copy.setItemMeta(meta);
+            inventory.setItem(i, copy);
+        }
+    }
+
+    @EventHandler
+    public void onEditorClick(InventoryClickEvent e) {
+        Inventory top = e.getView().getTopInventory();
+        if (!(top.getHolder() instanceof Menu) || e.getClickedInventory() != top) return;
+        ItemStack item = e.getCurrentItem();
+        if (item == null || item.isEmpty() || !e.getCursor().isEmpty()) return;
+        int change = switch (e.getClick()) {
+            case RIGHT -> 5;
+            case SHIFT_RIGHT -> -5;
+            case DROP -> 1;
+            case CONTROL_DROP -> -1;
+            default -> 0;
+        };
+        if (change == 0) return;
+        e.setCancelled(true);
+        ItemMeta meta = item.getItemMeta();
+        meta.getPersistentDataContainer().set(chanceKey, PersistentDataType.INTEGER,
+                Math.max(1, Math.min(1000, chance(item) + change)));
+        // clean() przy odswiezaniu usuwa ostatnia linie, wiec nowy przedmiot musi ja miec
+        if (!item.getItemMeta().getPersistentDataContainer().has(chanceKey)) {
+            List<Component> lore = new ArrayList<>(Objects.requireNonNullElse(meta.lore(), List.of()));
+            lore.add(Component.empty());
+            meta.lore(lore);
+        }
+        item.setItemMeta(meta);
+        e.setCurrentItem(item);
+        refresh(top);
+    }
+
     @EventHandler
     public void onClose(InventoryCloseEvent e) {
-        if (e.getInventory().getHolder() instanceof Menu) saveLoot();
+        if (!(e.getInventory().getHolder() instanceof Menu)) return;
+        saveLoot();
+        // przedmioty wyjete z okna traca dopisek o szansie
+        Inventory own = e.getPlayer().getInventory();
+        for (int i = 0; i < own.getSize(); i++) {
+            ItemStack item = own.getItem(i);
+            if (item != null && item.hasItemMeta()
+                    && item.getItemMeta().getPersistentDataContainer().has(chanceKey)) {
+                own.setItem(i, clean(item));
+            }
+        }
     }
 
     @Override
@@ -111,6 +192,8 @@ public final class Skrzynki extends JavaPlugin implements Listener {
         item.setItemMeta(meta);
         b.getWorld().spawn(b.getLocation().add(0.5, 0.5, 0.5), ItemDisplay.class, d -> {
             d.setItemStack(item);
+            d.setTransformation(new Transformation(new Vector3f(0, PODSTAWA, 0), new Quaternionf(),
+                    new Vector3f(SKALA, SKALA, SKALA), new Quaternionf()));
             d.getPersistentDataContainer().set(partKey, PersistentDataType.STRING, name);
             d.getPersistentDataContainer().set(typeKey, PersistentDataType.STRING, type);
         });
@@ -134,13 +217,14 @@ public final class Skrzynki extends JavaPlugin implements Listener {
     /** Obraca klape wokol tylnej krawedzi. */
     private void setLid(Block b, float degrees) {
         Quaternionf rot = new Quaternionf().rotateX((float) Math.toRadians(degrees));
-        Vector3f pivot = new Vector3f(0, 0, 0.34375f);
+        Vector3f pivot = new Vector3f(0, 0, 0.34375f * SKALA);
         Vector3f shift = new Vector3f(pivot).sub(rot.transform(new Vector3f(pivot)));
+        shift.y += PODSTAWA;
         for (Display d : parts(b)) {
             if (!"klapa".equals(d.getPersistentDataContainer().get(partKey, PersistentDataType.STRING))) continue;
             d.setInterpolationDelay(0);
             d.setInterpolationDuration(10);
-            d.setTransformation(new Transformation(shift, rot, new Vector3f(1, 1, 1), new Quaternionf()));
+            d.setTransformation(new Transformation(shift, rot, new Vector3f(SKALA, SKALA, SKALA), new Quaternionf()));
         }
     }
 
@@ -171,6 +255,7 @@ public final class Skrzynki extends JavaPlugin implements Listener {
         }
         if (!(s instanceof Player p)) return true;
         if (action.equals("nagrody")) {
+            refresh(editors.get(type).inventory);
             p.openInventory(editors.get(type).inventory);
             return true;
         }
@@ -188,17 +273,12 @@ public final class Skrzynki extends JavaPlugin implements Listener {
             above.setType(Material.BARRIER);
             spawn(above, "dol", type);
             spawn(above, "klapa", type);
-            above.getWorld().spawn(above.getLocation().add(0.5, 1.4, 0.5), TextDisplay.class, d -> {
-                d.text(Component.text("Skrzynia " + TYPY.get(type), NamedTextColor.GOLD));
-                d.setBillboard(Display.Billboard.CENTER);
-                d.getPersistentDataContainer().set(partKey, PersistentDataType.STRING, "napis");
-            });
             return true;
         }
         if (action.equals("usun")) {
             List<Display> list = parts(b);
             // napis wisi blok wyzej
-            for (Entity e : b.getWorld().getNearbyEntities(b.getLocation().add(0.5, 1.4, 0.5), 0.2, 0.2, 0.2)) {
+            for (Entity e : b.getWorld().getNearbyEntities(b.getLocation().add(0.5, 1.9, 0.5), 0.2, 0.2, 0.2)) {
                 if (e instanceof TextDisplay d && d.getPersistentDataContainer().has(partKey)) list.add(d);
             }
             if (b.getType() != Material.BARRIER || list.isEmpty()) p.sendMessage("To nie jest skrzynka.");
@@ -233,14 +313,23 @@ public final class Skrzynki extends JavaPlugin implements Listener {
         if (!busy.add(b.getLocation())) return;
         // losujemy z kopii, zeby edycja w trakcie nic nie popsula
         ThreadLocalRandom random = ThreadLocalRandom.current();
-        ItemStack reward = pool.get(random.nextInt(pool.size())).clone();
+        int roll = random.nextInt(pool.stream().mapToInt(this::chance).sum());
+        ItemStack won = pool.get(0);
+        for (ItemStack item : pool) {
+            roll -= chance(item);
+            if (roll < 0) {
+                won = item;
+                break;
+            }
+        }
+        ItemStack reward = clean(won);
 
         // nagroda trafia do gracza od razu, wiec nie przepadnie po wyjsciu
         hand.setAmount(hand.getAmount() - 1);
         p.getInventory().addItem(reward.clone()).values()
                 .forEach(left -> p.getWorld().dropItemNaturally(p.getLocation(), left));
 
-        Location center = b.getLocation().add(0.5, 1, 0.5);
+        Location center = b.getLocation().add(0.5, 1.4, 0.5);
         ItemDisplay show = b.getWorld().spawn(center, ItemDisplay.class, d -> {
             d.setPersistent(false);
             d.setBillboard(Display.Billboard.VERTICAL);
@@ -257,7 +346,7 @@ public final class Skrzynki extends JavaPlugin implements Listener {
             public void run() {
                 ticks += 4;
                 if (ticks <= 60) {
-                    show.setItemStack(pool.get(random.nextInt(pool.size())));
+                    show.setItemStack(clean(pool.get(random.nextInt(pool.size()))));
                     show.teleport(center.clone().add(0, ticks / 60.0, 0));
                     b.getWorld().playSound(center, Sound.UI_BUTTON_CLICK, 0.4f, 1.5f);
                 }
