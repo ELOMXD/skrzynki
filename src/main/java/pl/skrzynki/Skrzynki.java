@@ -367,6 +367,8 @@ public final class Skrzynki extends JavaPlugin implements Listener {
 
     private static final class MassMenu implements InventoryHolder {
         String type;
+        Block block;
+        boolean choose;
         Inventory inventory;
         @Override public Inventory getInventory() { return inventory; }
     }
@@ -394,6 +396,17 @@ public final class Skrzynki extends JavaPlugin implements Listener {
     }
 
     /** Niewidzialny przedmiot: przycisk jest namalowany w tle, tu zostaje tylko opis. */
+    private void takeKeys(Player p, String type, int left) {
+        ItemStack[] contents = p.getInventory().getStorageContents();
+        for (int i = 0; i < contents.length && left > 0; i++) {
+            if (!isKey(contents[i], type)) continue;
+            int take = Math.min(left, contents[i].getAmount());
+            contents[i].setAmount(contents[i].getAmount() - take);
+            left -= take;
+        }
+        p.getInventory().setStorageContents(contents);
+    }
+
     private static ItemStack button(String name, NamedTextColor color) {
         ItemStack item = new ItemStack(Material.PAPER);
         ItemMeta meta = item.getItemMeta();
@@ -414,9 +427,10 @@ public final class Skrzynki extends JavaPlugin implements Listener {
         return item;
     }
 
-    private void openMass(Player p, String type) {
+    private void openMass(Player p, Block block, String type) {
         MassMenu menu = new MassMenu();
         menu.type = type;
+        menu.block = block;
         Component title = Component.text("\uE001\uE000\uE002", NamedTextColor.WHITE)
                 .font(net.kyori.adventure.key.Key.key("skrzynki", "gui"))
                 .append(Component.text("Podgląd: " + TYPY.get(type), NamedTextColor.DARK_GRAY)
@@ -437,11 +451,34 @@ public final class Skrzynki extends JavaPlugin implements Listener {
             menu.inventory.setItem(i, shown);
         }
         for (int slot = 45; slot <= 47; slot++) menu.inventory.setItem(slot, button("Otwórz 1", NamedTextColor.GREEN));
-        menu.inventory.setItem(48, button("Otwórz 10", NamedTextColor.YELLOW));
+        menu.inventory.setItem(48, button("Otwórz kilka (2-6)", NamedTextColor.YELLOW));
         menu.inventory.setItem(49, counter(p, type));
         for (int slot = 51; slot <= 53; slot++) {
             menu.inventory.setItem(slot, button("Otwórz wszystkie (max 64)", NamedTextColor.RED));
         }
+        p.openInventory(menu.inventory);
+    }
+
+    /** Drugie okno: ile skrzynek otworzyc naraz. */
+    private void openChooser(Player p, Block block, String type) {
+        MassMenu menu = new MassMenu();
+        menu.type = type;
+        menu.block = block;
+        menu.choose = true;
+        menu.inventory = getServer().createInventory(menu, 27,
+                Component.text("Ile otworzyć? Klucze: " + countKeys(p, type)));
+        for (int n = 2; n <= 6; n++) {
+            ItemStack item = new ItemStack(Material.LIME_DYE, n);
+            ItemMeta meta = item.getItemMeta();
+            meta.displayName(Component.text("Otwórz " + n, NamedTextColor.GREEN));
+            item.setItemMeta(meta);
+            menu.inventory.setItem(9 + n, item);
+        }
+        ItemStack back = new ItemStack(Material.ARROW);
+        ItemMeta meta = back.getItemMeta();
+        meta.displayName(Component.text("Wróć", NamedTextColor.GRAY));
+        back.setItemMeta(meta);
+        menu.inventory.setItem(22, back);
         p.openInventory(menu.inventory);
     }
 
@@ -455,13 +492,31 @@ public final class Skrzynki extends JavaPlugin implements Listener {
         if (!(e.getView().getTopInventory().getHolder() instanceof MassMenu menu)) return;
         e.setCancelled(true);
         if (e.getClickedInventory() != menu.inventory || !(e.getWhoClicked() instanceof Player p)) return;
-        int wanted = switch (e.getSlot()) {
-            case 45, 46, 47 -> 1;
-            case 48 -> 10;
-            case 51, 52, 53 -> 64;
-            default -> 0;
-        };
+        int slot = e.getSlot();
+        if (!menu.choose && slot == 48) {
+            getServer().getScheduler().runTask(this, () -> openChooser(p, menu.block, menu.type));
+            return;
+        }
+        if (menu.choose && slot == 22) {
+            getServer().getScheduler().runTask(this, () -> openMass(p, menu.block, menu.type));
+            return;
+        }
+        int wanted = menu.choose
+                ? (slot >= 11 && slot <= 15 ? slot - 9 : 0)
+                : switch (slot) {
+                    case 45, 46, 47 -> 1;
+                    case 51, 52, 53 -> 64;
+                    default -> 0;
+                };
         if (wanted == 0) return;
+        if (wanted == 1) {
+            // okno zamykamy w nastepnym ticku i odpalamy animacje
+            getServer().getScheduler().runTask(this, () -> {
+                p.closeInventory();
+                openOne(p, menu.block, menu.type);
+            });
+            return;
+        }
         List<ItemStack> pool = items(editors.get(menu.type).inventory);
         int amount = Math.min(wanted, countKeys(p, menu.type));
         if (pool.isEmpty() || amount == 0) {
@@ -469,15 +524,7 @@ public final class Skrzynki extends JavaPlugin implements Listener {
             return;
         }
         // najpierw zabieramy klucze, potem dajemy nagrody
-        int left = amount;
-        ItemStack[] contents = p.getInventory().getStorageContents();
-        for (int i = 0; i < contents.length && left > 0; i++) {
-            if (!isKey(contents[i], menu.type)) continue;
-            int take = Math.min(left, contents[i].getAmount());
-            contents[i].setAmount(contents[i].getAmount() - take);
-            left -= take;
-        }
-        p.getInventory().setStorageContents(contents);
+        takeKeys(p, menu.type, amount);
 
         Map<ItemStack, Integer> won = new LinkedHashMap<>();
         for (int n = 0; n < amount; n++) {
@@ -493,7 +540,11 @@ public final class Skrzynki extends JavaPlugin implements Listener {
             p.sendMessage(Component.text("- ").append(name).append(Component.text(" x" + count)));
         });
         p.playSound(p.getLocation(), Sound.ENTITY_PLAYER_LEVELUP, 1f, 1f);
-        menu.inventory.setItem(49, counter(p, menu.type));
+        if (menu.choose) {
+            getServer().getScheduler().runTask(this, () -> openChooser(p, menu.block, menu.type));
+        } else {
+            menu.inventory.setItem(49, counter(p, menu.type));
+        }
     }
 
     @EventHandler
@@ -503,14 +554,13 @@ public final class Skrzynki extends JavaPlugin implements Listener {
                 || b == null || b.getType() != Material.BARRIER || parts(b).isEmpty()) return;
         e.setCancelled(true);
         Player p = e.getPlayer();
-        ItemStack hand = p.getInventory().getItemInMainHand();
-        String type = typeOf(b);
-        if (p.isSneaking()) {
-            openMass(p, type);
-            return;
-        }
-        if (!hand.hasItemMeta() || !type.equals(hand.getItemMeta().getPersistentDataContainer()
-                .get(keyKey, PersistentDataType.STRING))) {
+        openMass(p, b, typeOf(b));
+    }
+
+    /** Jedna skrzynka z animacja. */
+    private void openOne(Player p, Block b, String type) {
+        if (b.getType() != Material.BARRIER || parts(b).isEmpty()) return;
+        if (countKeys(p, type) == 0) {
             p.sendMessage("Potrzebujesz klucza: " + TYPY.get(type));
             return;
         }
@@ -524,7 +574,7 @@ public final class Skrzynki extends JavaPlugin implements Listener {
         ThreadLocalRandom random = ThreadLocalRandom.current();
         ItemStack reward = draw(pool);
 
-        hand.setAmount(hand.getAmount() - 1);
+        takeKeys(p, type, 1);
         pending.computeIfAbsent(p.getUniqueId(), id -> new ArrayList<>()).add(reward);
 
         Location center = b.getLocation().add(0.5, 1.4, 0.5);
