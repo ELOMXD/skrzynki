@@ -336,9 +336,19 @@ public final class Skrzynki extends JavaPlugin implements Listener {
                 pose(lid, 0.7 * hop, t / 4.0, 0);
                 p.spawnParticle(Particle.SMOKE, at, 6, 0.4, 0.1, 0.4, 0.01);
             }
-            case "endu" -> { // napoj trzesie sie, portalowe czasteczki
-                pose(lid, 0.3 * rise, 0, shake);
-                p.spawnParticle(Particle.PORTAL, at, 25, 0.3, 0.3, 0.3, 0.5);
+            case "endu" -> { // cola tryska ze slomki i rozlewa sie wokol
+                Particle.DustOptions cola = new Particle.DustOptions(Color.fromRGB(75, 35, 12), 1.5f);
+                Location top = at.clone().add(0, 0.2, 0);
+                for (int stream = 0; stream < 8; stream++) {
+                    double angle = stream * Math.PI / 4 + t / 30.0;
+                    for (double k = 0; k <= 1.0; k += 0.1) {
+                        double r = 1.3 * k * rise;
+                        p.spawnParticle(Particle.DUST, top.clone().add(Math.cos(angle) * r,
+                                2.4 * k * (1 - k) - 1.6 * k * k, Math.sin(angle) * r), 1, 0, 0, 0, 0, cola);
+                    }
+                }
+                p.spawnParticle(Particle.DUST, at.clone().add(0, -1.3, 0), (int) (40 * rise),
+                        0.8 * rise, 0.02, 0.8 * rise, 0, cola);
             }
             case "piekielna" -> { // taco drzy w ogniu
                 pose(lid, 0.3 * rise, shake, shake / 2);
@@ -369,6 +379,7 @@ public final class Skrzynki extends JavaPlugin implements Listener {
         String type;
         Block block;
         boolean choose;
+        boolean reels;
         Inventory inventory;
         @Override public Inventory getInventory() { return inventory; }
     }
@@ -431,10 +442,8 @@ public final class Skrzynki extends JavaPlugin implements Listener {
         MassMenu menu = new MassMenu();
         menu.type = type;
         menu.block = block;
-        Component title = Component.text("\uE001\uE000\uE002", NamedTextColor.WHITE)
-                .font(net.kyori.adventure.key.Key.key("skrzynki", "gui"))
-                .append(Component.text("Podgląd: " + TYPY.get(type), NamedTextColor.DARK_GRAY)
-                        .font(net.kyori.adventure.key.Key.key("minecraft", "default")));
+        Component title = Component.text("\uE001\uE000", NamedTextColor.WHITE)
+                .font(net.kyori.adventure.key.Key.key("skrzynki", "gui"));
         menu.inventory = getServer().createInventory(menu, 54, title);
 
         // podglad nagrod z procentami
@@ -451,7 +460,8 @@ public final class Skrzynki extends JavaPlugin implements Listener {
             menu.inventory.setItem(i, shown);
         }
         for (int slot = 45; slot <= 47; slot++) menu.inventory.setItem(slot, button("Otwórz 1", NamedTextColor.GREEN));
-        menu.inventory.setItem(48, button("Otwórz kilka (2-6)", NamedTextColor.YELLOW));
+        menu.inventory.setItem(48, button("Otwórz kilka (2-6)", NamedTextColor.RED));
+        menu.inventory.setItem(50, button("Otwórz kilka (2-6)", NamedTextColor.RED));
         menu.inventory.setItem(49, counter(p, type));
         for (int slot = 51; slot <= 53; slot++) {
             menu.inventory.setItem(slot, button("Otwórz wszystkie (max 64)", NamedTextColor.RED));
@@ -482,6 +492,76 @@ public final class Skrzynki extends JavaPlugin implements Listener {
         p.openInventory(menu.inventory);
     }
 
+    private static ItemStack pane(Material material) {
+        ItemStack item = new ItemStack(material);
+        ItemMeta meta = item.getItemMeta();
+        meta.displayName(Component.empty());
+        item.setItemMeta(meta);
+        return item;
+    }
+
+    /** Animacja losowania kilku skrzynek naraz: kazda ma swoja kolumne. */
+    private void openReels(Player p, Block block, String type, int wanted) {
+        List<ItemStack> pool = items(editors.get(type).inventory);
+        int amount = Math.min(wanted, countKeys(p, type));
+        if (pool.isEmpty() || amount == 0) {
+            p.sendMessage(pool.isEmpty() ? "Brak nagrod w skrzynce." : "Nie masz kluczy!");
+            return;
+        }
+        if (!busy.add(p.getUniqueId())) return;
+        takeKeys(p, type, amount);
+
+        int[][] layouts = {{4}, {3, 5}, {2, 4, 6}, {1, 3, 5, 7}, {2, 3, 4, 5, 6}, {1, 2, 3, 5, 6, 7}};
+        int[] columns = layouts[amount - 1];
+        List<ItemStack> rewards = new ArrayList<>();
+        for (int i = 0; i < amount; i++) rewards.add(draw(pool));
+        pending.computeIfAbsent(p.getUniqueId(), id -> new ArrayList<>()).addAll(rewards);
+
+        MassMenu menu = new MassMenu();
+        menu.type = type;
+        menu.block = block;
+        menu.reels = true;
+        menu.inventory = getServer().createInventory(menu, 45, Component.text("Losowanie x" + amount));
+        for (int i = 0; i < 45; i++) menu.inventory.setItem(i, pane(Material.BLACK_STAINED_GLASS_PANE));
+        for (int c : columns) {
+            menu.inventory.setItem(c, pane(Material.RED_STAINED_GLASS_PANE));
+            menu.inventory.setItem(36 + c, pane(Material.RED_STAINED_GLASS_PANE));
+        }
+        p.openInventory(menu.inventory);
+
+        ThreadLocalRandom random = ThreadLocalRandom.current();
+        new BukkitRunnable() {
+            int ticks;
+            int stopped;
+            @Override
+            public void run() {
+                ticks += 2;
+                // kolumny zatrzymuja sie jedna po drugiej, co pol sekundy
+                for (int i = stopped; i < columns.length; i++) {
+                    int c = columns[i];
+                    menu.inventory.setItem(27 + c, menu.inventory.getItem(18 + c));
+                    menu.inventory.setItem(18 + c, menu.inventory.getItem(9 + c));
+                    menu.inventory.setItem(9 + c, clean(pool.get(random.nextInt(pool.size()))));
+                }
+                p.playSound(p.getLocation(), Sound.UI_BUTTON_CLICK, 0.3f, 1.4f);
+                if (stopped < columns.length && ticks >= 50 + stopped * 10) {
+                    int c = columns[stopped];
+                    menu.inventory.setItem(18 + c, rewards.get(stopped));
+                    menu.inventory.setItem(c, pane(Material.LIME_STAINED_GLASS_PANE));
+                    menu.inventory.setItem(36 + c, pane(Material.LIME_STAINED_GLASS_PANE));
+                    p.playSound(p.getLocation(), Sound.BLOCK_NOTE_BLOCK_PLING, 1f, 1f + stopped * 0.15f);
+                    stopped++;
+                }
+                if (stopped == columns.length) {
+                    rewards.forEach(reward -> give(p, reward));
+                    p.playSound(p.getLocation(), Sound.ENTITY_PLAYER_LEVELUP, 1f, 1f);
+                    busy.remove(p.getUniqueId());
+                    cancel();
+                }
+            }
+        }.runTaskTimer(Skrzynki.this, 2L, 2L);
+    }
+
     @EventHandler
     public void onMassDrag(InventoryDragEvent e) {
         if (e.getView().getTopInventory().getHolder() instanceof MassMenu) e.setCancelled(true);
@@ -493,7 +573,8 @@ public final class Skrzynki extends JavaPlugin implements Listener {
         e.setCancelled(true);
         if (e.getClickedInventory() != menu.inventory || !(e.getWhoClicked() instanceof Player p)) return;
         int slot = e.getSlot();
-        if (!menu.choose && slot == 48) {
+        if (menu.reels) return;
+        if (!menu.choose && (slot == 48 || slot == 50)) {
             getServer().getScheduler().runTask(this, () -> openChooser(p, menu.block, menu.type));
             return;
         }
@@ -509,6 +590,10 @@ public final class Skrzynki extends JavaPlugin implements Listener {
                     default -> 0;
                 };
         if (wanted == 0) return;
+        if (menu.choose) {
+            getServer().getScheduler().runTask(this, () -> openReels(p, menu.block, menu.type, wanted));
+            return;
+        }
         if (wanted == 1) {
             // okno zamykamy w nastepnym ticku i odpalamy animacje
             getServer().getScheduler().runTask(this, () -> {
@@ -540,11 +625,7 @@ public final class Skrzynki extends JavaPlugin implements Listener {
             p.sendMessage(Component.text("- ").append(name).append(Component.text(" x" + count)));
         });
         p.playSound(p.getLocation(), Sound.ENTITY_PLAYER_LEVELUP, 1f, 1f);
-        if (menu.choose) {
-            getServer().getScheduler().runTask(this, () -> openChooser(p, menu.block, menu.type));
-        } else {
-            menu.inventory.setItem(49, counter(p, menu.type));
-        }
+        menu.inventory.setItem(49, counter(p, menu.type));
     }
 
     @EventHandler
