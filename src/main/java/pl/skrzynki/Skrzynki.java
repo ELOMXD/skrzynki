@@ -233,9 +233,33 @@ public final class Skrzynki extends JavaPlugin implements Listener {
 
     @Override
     public List<String> onTabComplete(CommandSender s, Command c, String alias, String[] args) {
-        if (args.length == 1) return List.of("postaw", "usun", "nagrody", "klucz");
+        if (args.length == 1) return List.of("postaw", "usun", "nagrody", "klucz", "obroc");
+        if (args.length == 2 && args[0].equalsIgnoreCase("obroc")) return List.of("45", "90", "180", "270");
         if (args.length == 2) return TYPY.keySet().stream().filter(t -> t.startsWith(args[1])).toList();
         return null;
+    }
+
+    /** Ustawia kat skrzynki, na ktora patrzy gracz. Bez liczby obraca o 90 stopni. */
+    private void rotate(Player p, String[] args) {
+        Block b = p.getTargetBlockExact(5);
+        if (b == null || b.getType() != Material.BARRIER || parts(b).isEmpty()) {
+            p.sendMessage("Popatrz z bliska na skrzynke.");
+            return;
+        }
+        Float degrees = null;
+        if (args.length > 1) {
+            try {
+                degrees = Float.parseFloat(args[1]);
+            } catch (NumberFormatException ex) {
+                p.sendMessage("Uzycie: /skrzynka obroc <stopnie>, np. /skrzynka obroc 90");
+                return;
+            }
+        }
+        for (Display d : parts(b)) {
+            float yaw = degrees != null ? degrees : d.getLocation().getYaw() + 90;
+            d.setRotation(((yaw % 360) + 360) % 360, 0);
+        }
+        p.sendMessage("Obrocono skrzynke.");
     }
 
     @Override
@@ -243,6 +267,10 @@ public final class Skrzynki extends JavaPlugin implements Listener {
         if (args.length == 0) return false;
         String action = args[0].toLowerCase(Locale.ROOT);
         String type = args.length > 1 ? args[1].toLowerCase(Locale.ROOT) : "";
+        if (action.equals("obroc")) {
+            if (s instanceof Player p) rotate(p, args);
+            return true;
+        }
         if (!action.equals("usun") && !TYPY.containsKey(type)) {
             s.sendMessage("Podaj rodzaj: " + String.join(", ", TYPY.keySet()));
             return true;
